@@ -169,11 +169,34 @@ int main() {
         if (poll(&event, 1, 100) > 0) {
           std::array<unsigned char, 64> data {};
           const auto got = read(fd.value, data.data(), data.size());
+          const int read_error = errno;
           if (got > 0 && data[0] == 0x01) {
             ++seen;
           } else {
             ++other;
-            std::fprintf(stderr, "hidraw read %zd bytes, first byte 0x%02x\n", got, got > 0 ? data[0] : 0);
+            if (other <= 2) {
+              std::fprintf(stderr, "hidraw revents 0x%x read %zd bytes (%s)\n", static_cast<unsigned>(event.revents), got,
+                           got < 0 ? std::strerror(read_error) : "data");
+            }
+          }
+        }
+      }
+      {
+        char link[256] {};
+        const auto opened = fs::path("/proc/self/fd") / std::to_string(fd.value);
+        const auto length = readlink(opened.c_str(), link, sizeof(link) - 1);
+        std::fprintf(stderr, "probe holds %s\n", length > 0 ? link : "(unknown)");
+        for (const auto &entry : fs::directory_iterator("/sys/class/hidraw")) {
+          std::ifstream file(entry.path() / "device/uevent");
+          std::string line, driver = "(none)", id;
+          bool match = false;
+          while (std::getline(file, line)) {
+            if (line == "HID_UNIQ=" + std::string(address)) match = true;
+            if (line.rfind("DRIVER=", 0) == 0) driver = line.substr(7);
+          }
+          if (match) {
+            std::fprintf(stderr, "now present: %s -> %s driver %s\n", entry.path().filename().c_str(),
+                         fs::read_symlink(entry.path() / "device").filename().c_str(), driver.c_str());
           }
         }
       }
