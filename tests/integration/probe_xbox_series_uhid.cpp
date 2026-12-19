@@ -143,6 +143,9 @@ int main() {
     pad.set_pressed_buttons(J::A | J::MISC_FLAG | J::HOME | J::DPAD_UP | J::DPAD_RIGHT);
     pad.set_triggers(255, 0);
     pad.set_stick(J::LS, 32767, 32767);  // right and up
+    // hid-core drops input while the driver is still probing, which can
+    // overlap the moment the hidraw node appears: give the probe time to end.
+    std::this_thread::sleep_for(500ms);
     pad.flush();
 
     auto report = read_report(fd.value, size);
