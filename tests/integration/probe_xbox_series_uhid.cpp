@@ -135,10 +135,9 @@ int main() {
               std::string("controller ids differ: ") + ids);
     }
 
-    // Drain the neutral report sent at creation.
+    // The neutral report sent at creation predates this hidraw open, so
+    // hidraw never queues it: the first report read is the one below.
     int size = 0;
-    auto report = read_report(fd.value, size);
-    require(size == 17, "input report is not 17 bytes");
 
     using J = inputtino::Joypad;
     pad.set_pressed_buttons(J::A | J::MISC_FLAG | J::HOME | J::DPAD_UP | J::DPAD_RIGHT);
@@ -146,7 +145,7 @@ int main() {
     pad.set_stick(J::LS, 32767, 32767);  // right and up
     pad.flush();
 
-    report = read_report(fd.value, size);
+    auto report = read_report(fd.value, size);
     require(size == 17, "input report is not 17 bytes");
     const auto u16 = [&](int offset) {
       return report[offset] | (report[offset + 1] << 8);
