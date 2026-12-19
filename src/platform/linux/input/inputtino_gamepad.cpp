@@ -59,6 +59,25 @@ namespace platf::gamepad {
     });
   }
 
+  auto create_xbox_series(int globalIndex) {
+    // A Bluetooth address of its own lets get_nodes() find this pad's input nodes
+    // and keeps the identity stable for the same slot across reconnects.
+    std::string device_uniq;
+    if (globalIndex >= 0 && globalIndex <= 255) {
+      device_uniq = std::format("02:00:00:0b:13:{:02x}", globalIndex);
+    }
+
+    return xbox_series_joypad_t::create({
+      // The real controller's name, so tools that match on it treat this pad alike.
+      .name = inputtino_name_for_seat("Xbox Wireless Controller"sv),
+      // Xbox Series X|S controller over Bluetooth, firmware 5.x
+      .vendor_id = 0x045E,
+      .product_id = 0x0B13,
+      .version = 0x0515,
+      .device_uniq = device_uniq,
+    });
+  }
+
   auto create_ds5(int globalIndex) {
     std::string device_mac = "";  // Inputtino checks empty() to generate a random MAC
 
@@ -76,6 +95,9 @@ namespace platf::gamepad {
     if (config::input.gamepad == "xone"sv) {
       BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox One controller (manual selection)"sv;
       selectedGamepadType = XboxOneWired;
+    } else if (config::input.gamepad == "xseries"sv) {
+      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox Series controller (manual selection)"sv;
+      selectedGamepadType = XboxSeriesBluetooth;
     } else if (config::input.gamepad == "ds4"sv) {
       BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be DualShock 4 controller (manual selection)"sv;
       selectedGamepadType = DualShock4Wired;
@@ -85,6 +107,10 @@ namespace platf::gamepad {
     } else if (config::input.gamepad == "switch"sv) {
       BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Nintendo Pro controller (manual selection)"sv;
       selectedGamepadType = SwitchProWired;
+    } else if (metadata.type == LI_CTYPE_XBOX && (metadata.supportedButtons & MISC_BUTTON)) {
+      // Only the Xbox Series pad has a Share button; an Xbox One pad would drop it.
+      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox Series controller (auto-selected by client-reported type and Share button)"sv;
+      selectedGamepadType = XboxSeriesBluetooth;
     } else if (metadata.type == LI_CTYPE_XBOX) {
       BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox One controller (auto-selected by client-reported type)"sv;
       selectedGamepadType = XboxOneWired;
@@ -105,7 +131,7 @@ namespace platf::gamepad {
       selectedGamepadType = XboxOneWired;
     }
 
-    if (selectedGamepadType == XboxOneWired || selectedGamepadType == SwitchProWired) {
+    if (selectedGamepadType == XboxOneWired || selectedGamepadType == XboxSeriesBluetooth || selectedGamepadType == SwitchProWired) {
       if (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO)) {
         BOOST_LOG(warning) << "Gamepad " << id.globalIndex << " has motion sensors, but they are not usable when emulating a joypad different from DS5"sv;
       }
@@ -132,7 +158,26 @@ namespace platf::gamepad {
       static_cast<void>(platf::raise_gamepad_feedback_deduped(*feedback_queue, gamepad_feedback_msg_t::make_rumble(idx, low_freq, high_freq), gamepad->last_rumble));
     };
 
+    if (selectedGamepadType == XboxSeriesBluetooth) {
+      auto xSeries = create_xbox_series(id.globalIndex);
+      if (xSeries) {
+        (*xSeries).set_on_rumble(on_rumble_fn);
+        (*xSeries).set_on_trigger_rumble([feedback_queue, idx = id.clientRelativeIndex, gamepad](int left, int right) {
+          // Coalesced admission; the duplicate cache follows acceptance.
+          static_cast<void>(platf::raise_gamepad_feedback_deduped(*feedback_queue, gamepad_feedback_msg_t::make_rumble_triggers(idx, static_cast<std::uint16_t>(left), static_cast<std::uint16_t>(right)), gamepad->last_rumble_triggers));
+        });
+        gamepad->joypad = std::make_unique<joypads_t>(std::move(*xSeries));
+        raw->gamepads[id.globalIndex] = std::move(gamepad);
+        return 0;
+      }
+      // Creating it needs /dev/uhid; without access keep the client playing on an Xbox One pad.
+      BOOST_LOG(warning) << "Unable to create virtual Xbox Series controller, falling back to Xbox One: " << xSeries.getErrorMessage();
+      selectedGamepadType = XboxOneWired;
+    }
+
     switch (selectedGamepadType) {
+      case XboxSeriesBluetooth:
+        return -1;  // Handled above.
       case XboxOneWired:
         {
           auto xOne = create_xbox_one();
@@ -249,6 +294,11 @@ namespace platf::gamepad {
       gc.set_triggers(gamepad_state.lt, gamepad_state.rt);
     },
                *gamepad->joypad);
+
+    // The Xbox Series pad sends one HID report per client update, not one per setter.
+    if (auto *xSeries = std::get_if<xbox_series_joypad_t>(gamepad->joypad.get())) {
+      xSeries->flush();
+    }
   }
 
   void touch(input_raw_t *raw, const gamepad_touch_t &touch) {
@@ -350,6 +400,7 @@ namespace platf::gamepad {
       static std::vector gps {
         supported_gamepad_t {"auto", true, ""},
         supported_gamepad_t {"xone", false, ""},
+        supported_gamepad_t {"xseries", false, ""},
         supported_gamepad_t {"ds4", false, ""},
         supported_gamepad_t {"ds5", false, ""},
         supported_gamepad_t {"switch", false, ""},
@@ -362,10 +413,12 @@ namespace platf::gamepad {
     auto ds5 = create_ds5(-1);  // Index -1 will result in a random MAC virtual device, which is fine for probing
     auto switchPro = create_switch();
     auto xOne = create_xbox_one();
+    auto xSeries = create_xbox_series(-1);
 
     static std::vector gps {
       supported_gamepad_t {"auto", true, ""},
       supported_gamepad_t {"xone", static_cast<bool>(xOne), !xOne ? xOne.getErrorMessage() : ""},
+      supported_gamepad_t {"xseries", static_cast<bool>(xSeries), !xSeries ? xSeries.getErrorMessage() : ""},
       supported_gamepad_t {"ds4", static_cast<bool>(ds4), !ds4 ? ds4.getErrorMessage() : ""},
       supported_gamepad_t {"ds5", static_cast<bool>(ds5), !ds5 ? ds5.getErrorMessage() : ""},
       supported_gamepad_t {"switch", static_cast<bool>(switchPro), !switchPro ? switchPro.getErrorMessage() : ""},

@@ -1,0 +1,150 @@
+// Manual live-device test. Creates only its own temporary UHID Xbox Series controller.
+//
+// Checks that the kernel sees a Bluetooth 045E:0B13 HID device, that one flush
+// produces one input report with the expected bytes for A, Share, Xbox, the
+// d-pad, both triggers and the left stick, and that a rumble output report
+// written to the hidraw node reaches the rumble and trigger rumble callbacks.
+#include "src/platform/linux/input/inputtino_xbox_series.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <linux/hidraw.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <stdexcept>
+#include <string>
+#include <sys/ioctl.h>
+#include <thread>
+#include <unistd.h>
+
+using namespace std::chrono_literals;
+namespace fs = std::filesystem;
+
+static void require(bool ok, const char *message) {
+  if (!ok) {
+    throw std::runtime_error(message);
+  }
+}
+
+struct fd_t {
+  int value = -1;
+
+  ~fd_t() {
+    if (value >= 0) {
+      close(value);
+    }
+  }
+};
+
+static int find_device(const std::string &identity) {
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    for (const auto &entry : fs::directory_iterator("/sys/class/hidraw")) {
+      std::ifstream file(entry.path() / "device/uevent");
+      std::string line;
+      while (std::getline(file, line)) {
+        if (line == "HID_UNIQ=" + identity) {
+          int fd = open((fs::path("/dev") / entry.path().filename()).c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+          if (fd >= 0) {
+            return fd;
+          }
+        }
+      }
+    }
+    std::this_thread::sleep_for(50ms);
+  }
+  throw std::runtime_error("temporary controller hidraw node unavailable");
+}
+
+static std::array<unsigned char, 64> read_report(int fd, int &size) {
+  std::array<unsigned char, 64> report {};
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    pollfd event {fd, POLLIN, 0};
+    if (poll(&event, 1, 100) <= 0) {
+      continue;
+    }
+    size = static_cast<int>(read(fd, report.data(), report.size()));
+    if (size > 0 && report[0] == 0x01) {
+      return report;
+    }
+  }
+  throw std::runtime_error("no input report");
+}
+
+int main() {
+  try {
+    char address[18];
+    std::snprintf(address, sizeof(address), "02:78:0b:%02x:%02x:%02x", (getpid() >> 16) & 255, (getpid() >> 8) & 255, getpid() & 255);
+    auto result = platf::gamepad::xbox_series_joypad_t::create({
+      .name = "Vibeshine Xbox Series probe",
+      .vendor_id = 0x045E,
+      .product_id = 0x0B13,
+      .version = 0x0515,
+      .device_uniq = address,
+    });
+    require(bool(result), "Xbox Series creation failed");
+    auto &pad = *result;
+
+    std::atomic_int strong {-1}, weak {-1}, left_trigger {-1}, right_trigger {-1};
+    pad.set_on_rumble([&](int low, int high) {
+      strong = low;
+      weak = high;
+    });
+    pad.set_on_trigger_rumble([&](int left, int right) {
+      left_trigger = left;
+      right_trigger = right;
+    });
+
+    fd_t fd {find_device(address)};
+    hidraw_devinfo info {};
+    require(ioctl(fd.value, HIDIOCGRAWINFO, &info) == 0, "hidraw info read failed");
+    require(info.bustype == BUS_BLUETOOTH, "controller is not Bluetooth");
+    require(static_cast<unsigned short>(info.vendor) == 0x045E && static_cast<unsigned short>(info.product) == 0x0B13, "controller ids differ");
+
+    // Drain the neutral report sent at creation.
+    int size = 0;
+    auto report = read_report(fd.value, size);
+    require(size == 17, "input report is not 17 bytes");
+
+    using J = inputtino::Joypad;
+    pad.set_pressed_buttons(J::A | J::MISC_FLAG | J::HOME | J::DPAD_UP | J::DPAD_RIGHT);
+    pad.set_triggers(255, 0);
+    pad.set_stick(J::LS, 32767, 32767);  // right and up
+    pad.flush();
+
+    report = read_report(fd.value, size);
+    require(size == 17, "input report is not 17 bytes");
+    const auto u16 = [&](int offset) {
+      return report[offset] | (report[offset + 1] << 8);
+    };
+    require(u16(1) == 65535, "left stick X not at the right edge");
+    require(u16(3) == 0, "left stick Y not at the top (Y must grow downward)");
+    require(u16(9) == 1023 && u16(11) == 0, "triggers not scaled to 10 bits");
+    require(report[13] == 2, "d-pad up+right is not hat 2");
+    require(u16(14) == ((1 << 0) | (1 << 12)), "A and Xbox bits wrong");
+    require(report[16] == 0x01, "Share bit not set");
+
+    // Rumble: enable all four actuators with distinct magnitudes.
+    const std::array<unsigned char, 9> rumble {0x03, 0x0f, 25, 50, 100, 75, 0xff, 0x00, 0xeb};
+    require(write(fd.value, rumble.data(), rumble.size()) == static_cast<ssize_t>(rumble.size()), "rumble write failed");
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < deadline && right_trigger < 0) {
+      std::this_thread::sleep_for(10ms);
+    }
+    require(strong == 65535 && weak == 49151, "main motors not forwarded");
+    require(left_trigger == 16384 && right_trigger == 32768, "trigger motors not forwarded");
+
+    pad.set_pressed_buttons(0);
+    pad.flush();
+    std::printf("Xbox Series live Bluetooth ids, input report (sticks, triggers, hat, A, Xbox, Share) and rumble: PASS\n");
+  } catch (const std::exception &error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
+  }
+}

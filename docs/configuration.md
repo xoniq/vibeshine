@@ -473,6 +473,13 @@ editing the `conf` file in a text editor. Use the examples as reference.
         <td>Xbox One controller
             @note{This option applies to FreeBSD and Linux only.}</td>
     </tr>
+    <tr>
+        <td>xseries</td>
+        <td>Xbox Series X|S controller, presented over UHID as the controller is on Bluetooth
+            (045E:0B13), including its Share button and impulse trigger rumble. Automatic
+            selection picks it for Xbox clients that report a Share button.
+            @note{This option applies to Linux only and needs access to `/dev/uhid`.}</td>
+    </tr>
 </table>
 
 ### ds4_back_as_touchpad_click
