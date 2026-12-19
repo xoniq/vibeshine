@@ -121,6 +121,10 @@ int main() {
       right_trigger = right;
     });
 
+    // udev may load a specialised HID driver (hid-microsoft) for these ids and
+    // the kernel then rebinds the device, replacing its hidraw node: let that
+    // settle before opening the node the probe keeps.
+    std::this_thread::sleep_for(1s);
     fd_t fd {find_device(address)};
     hidraw_devinfo info {};
     require(ioctl(fd.value, HIDIOCGRAWINFO, &info) == 0, "hidraw info read failed");
@@ -143,9 +147,6 @@ int main() {
     pad.set_pressed_buttons(J::A | J::MISC_FLAG | J::HOME | J::DPAD_UP | J::DPAD_RIGHT);
     pad.set_triggers(255, 0);
     pad.set_stick(J::LS, 32767, 32767);  // right and up
-    // hid-core drops input while the driver is still probing, which can
-    // overlap the moment the hidraw node appears: give the probe time to end.
-    std::this_thread::sleep_for(500ms);
     {
       const int error = pad.flush();
       require(error == 0, std::string("input report write failed: ") + std::strerror(error));
