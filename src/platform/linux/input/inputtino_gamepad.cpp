@@ -2,6 +2,12 @@
  * @file src/platform/linux/input/inputtino_gamepad.cpp
  * @brief Definitions for inputtino gamepad input handling.
  */
+// standard includes
+#include <array>
+#include <filesystem>
+#include <optional>
+#include <string>
+
 // lib includes
 #include <boost/locale.hpp>
 #include <inputtino/input.hpp>
@@ -89,6 +95,44 @@ namespace platf::gamepad {
     return inputtino::PS5Joypad::create({.name = inputtino_name_for_seat("Sunshine PS5 (virtual) pad"sv), .vendor_id = 0x054C, .product_id = 0x0CE6, .version = 0x8111, .device_phys = device_mac, .device_uniq = device_mac});
   }
 
+  /**
+   * @brief Report what keeps the emulated Xbox Series pad from working, if anything.
+   * @details xpadneo, a common out-of-tree driver, claims every Xbox Bluetooth controller,
+   *          the emulated one included: its udev rules unbind the pad from hid-microsoft and
+   *          hide its hidraw node, so Steam and SDL lose the Share button, and while its module
+   *          is not loaded the pad is left without any driver and delivers no input at all.
+   * @return The reason, or an empty optional when nothing is in the way.
+   */
+  std::optional<std::string> xbox_series_blocker() {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    if (fs::exists("/sys/bus/hid/drivers/xpadneo", error)) {
+      return "the xpadneo driver is loaded"s;
+    }
+    // A rule file in an earlier directory overrides the same name in a later one;
+    // linking it to /dev/null (or emptying it) masks it.
+    static constexpr std::array rule_directories {
+      "/etc/udev/rules.d",
+      "/run/udev/rules.d",
+      "/usr/local/lib/udev/rules.d",
+      "/usr/lib/udev/rules.d",
+      "/lib/udev/rules.d",
+    };
+    for (const auto *name : {"60-xpadneo.rules", "70-xpadneo-disable-hidraw.rules"}) {
+      for (const auto *directory : rule_directories) {
+        const auto rule = fs::path(directory) / name;
+        if (!fs::exists(fs::symlink_status(rule, error))) {
+          continue;
+        }
+        if (fs::is_regular_file(rule, error) && fs::file_size(rule, error) > 0) {
+          return "xpadneo's udev rule " + rule.string() + " is installed"s;
+        }
+        break;  // Masked: later directories do not apply.
+      }
+    }
+    return std::nullopt;
+  }
+
   int alloc(input_raw_t *raw, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
     ControllerType selectedGamepadType;
 
@@ -96,8 +140,14 @@ namespace platf::gamepad {
       BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox One controller (manual selection)"sv;
       selectedGamepadType = XboxOneWired;
     } else if (config::input.gamepad == "xseries"sv) {
-      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox Series controller (manual selection)"sv;
-      selectedGamepadType = XboxSeriesBluetooth;
+      if (const auto blocker = xbox_series_blocker()) {
+        BOOST_LOG(warning) << "Gamepad " << id.globalIndex << " will be Xbox One controller instead of the selected Xbox Series controller: "sv
+                           << *blocker << ", and xpadneo takes over emulated Xbox Bluetooth controllers. Uninstall xpadneo to use the Xbox Series controller."sv;
+        selectedGamepadType = XboxOneWired;
+      } else {
+        BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox Series controller (manual selection)"sv;
+        selectedGamepadType = XboxSeriesBluetooth;
+      }
     } else if (config::input.gamepad == "ds4"sv) {
       BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be DualShock 4 controller (manual selection)"sv;
       selectedGamepadType = DualShock4Wired;
@@ -107,10 +157,14 @@ namespace platf::gamepad {
     } else if (config::input.gamepad == "switch"sv) {
       BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Nintendo Pro controller (manual selection)"sv;
       selectedGamepadType = SwitchProWired;
-    } else if (metadata.type == LI_CTYPE_XBOX && (metadata.supportedButtons & MISC_BUTTON)) {
+    } else if (metadata.type == LI_CTYPE_XBOX && (metadata.supportedButtons & MISC_BUTTON) && !xbox_series_blocker()) {
       // Only the Xbox Series pad has a Share button; an Xbox One pad would drop it.
       BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox Series controller (auto-selected by client-reported type and Share button)"sv;
       selectedGamepadType = XboxSeriesBluetooth;
+    } else if (metadata.type == LI_CTYPE_XBOX && (metadata.supportedButtons & MISC_BUTTON)) {
+      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox One controller (auto-selected by client-reported type; the Xbox Series controller is unavailable because "sv
+                      << *xbox_series_blocker() << ", and xpadneo takes over emulated Xbox Bluetooth controllers)"sv;
+      selectedGamepadType = XboxOneWired;
     } else if (metadata.type == LI_CTYPE_XBOX) {
       BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox One controller (auto-selected by client-reported type)"sv;
       selectedGamepadType = XboxOneWired;
@@ -413,7 +467,9 @@ namespace platf::gamepad {
     auto ds5 = create_ds5(-1);  // Index -1 will result in a random MAC virtual device, which is fine for probing
     auto switchPro = create_switch();
     auto xOne = create_xbox_one();
-    auto xSeries = create_xbox_series(-1);
+    // Probing would also hand xpadneo a pad to claim (it greets each one with a rumble).
+    const auto xSeriesBlocker = xbox_series_blocker();
+    auto xSeries = xSeriesBlocker ? inputtino::Result<xbox_series_joypad_t>(inputtino::Error(*xSeriesBlocker)) : create_xbox_series(-1);
 
     static std::vector gps {
       supported_gamepad_t {"auto", true, ""},
