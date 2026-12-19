@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cerrno>
 #include <cstring>
 #include <endian.h>
 #include <filesystem>
@@ -165,22 +166,25 @@ namespace platf::gamepad {
 
   namespace {
 
-    void send_report_locked(xbox_series_joypad_t::state_t &state) {
+    int send_report_locked(xbox_series_joypad_t::state_t &state) {
       if (!state.device) {
-        return;
+        return ENODEV;
       }
       if (state.sent_once && std::memcmp(&state.report, &state.last_sent, sizeof(state.report)) == 0) {
-        return;
+        return 0;
       }
 
       uhid_event event {};
       event.type = UHID_INPUT2;
       event.u.input2.size = sizeof(state.report);
       std::memcpy(event.u.input2.data, &state.report, sizeof(state.report));
-      if (state.device->send(event)) {
-        state.last_sent = state.report;
-        state.sent_once = true;
+      errno = 0;
+      if (!state.device->send(event)) {
+        return errno ? errno : EIO;
       }
+      state.last_sent = state.report;
+      state.sent_once = true;
+      return 0;
     }
 
     void process_rumble_report(const std::shared_ptr<xbox_series_joypad_t::state_t> &state, const std::uint8_t *data, std::size_t size) {
@@ -421,9 +425,9 @@ namespace platf::gamepad {
     }
   }
 
-  void xbox_series_joypad_t::flush() {
+  int xbox_series_joypad_t::flush() {
     std::lock_guard lock(state_->report_mutex);
-    send_report_locked(*state_);
+    return send_report_locked(*state_);
   }
 
   void xbox_series_joypad_t::set_on_rumble(const std::function<void(int, int)> &callback) {

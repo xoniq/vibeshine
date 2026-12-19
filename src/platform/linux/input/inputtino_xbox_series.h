@@ -47,8 +47,9 @@ namespace platf::gamepad {
      * @brief Send the current state to the kernel if it changed since the last report.
      * @details The setters only update the report, so one client update produces one
      *          HID report instead of one per setter.
+     * @return 0 when sent or unchanged, otherwise the errno of the failed write.
      */
-    void flush();
+    int flush();
 
     /**
      * @brief Called with the main motors, each 0-65535: low frequency (left, strong) and high frequency (right, weak).

@@ -146,9 +146,41 @@ int main() {
     // hid-core drops input while the driver is still probing, which can
     // overlap the moment the hidraw node appears: give the probe time to end.
     std::this_thread::sleep_for(500ms);
-    pad.flush();
+    {
+      const int error = pad.flush();
+      require(error == 0, std::string("input report write failed: ") + std::strerror(error));
+    }
 
-    auto report = read_report(fd.value, size);
+    std::array<unsigned char, 64> report {};
+    try {
+      report = read_report(fd.value, size);
+    } catch (const std::runtime_error &) {
+      // Diagnose: keep changing the right stick and count what hidraw sees.
+      int written = 0, failed = 0, last_error = 0, seen = 0, other = 0;
+      for (int step = 0; step < 20; ++step) {
+        pad.set_stick(J::RS, static_cast<short>(step * 1000), 0);
+        if (const int error = pad.flush(); error == 0) {
+          ++written;
+        } else {
+          ++failed;
+          last_error = error;
+        }
+        pollfd event {fd.value, POLLIN, 0};
+        if (poll(&event, 1, 100) > 0) {
+          std::array<unsigned char, 64> data {};
+          const auto got = read(fd.value, data.data(), data.size());
+          if (got > 0 && data[0] == 0x01) {
+            ++seen;
+          } else {
+            ++other;
+            std::fprintf(stderr, "hidraw read %zd bytes, first byte 0x%02x\n", got, got > 0 ? data[0] : 0);
+          }
+        }
+      }
+      std::fprintf(stderr, "diagnose: %d writes ok, %d failed (last: %s), %d reports seen, %d other reads\n",
+                   written, failed, last_error ? std::strerror(last_error) : "-", seen, other);
+      throw;
+    }
     require(size == 17, "input report is not 17 bytes");
     const auto u16 = [&](int offset) {
       return report[offset] | (report[offset + 1] << 8);
