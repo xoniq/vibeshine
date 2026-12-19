@@ -108,7 +108,7 @@ int main() {
       .version = 0x0515,
       .device_uniq = address,
     });
-    require(bool(result), "Xbox Series creation failed");
+    require(bool(result), std::string("Xbox Series creation failed: ") + (result ? "" : result.getErrorMessage()));
     auto &pad = *result;
 
     std::atomic_int strong {-1}, weak {-1}, left_trigger {-1}, right_trigger {-1};
