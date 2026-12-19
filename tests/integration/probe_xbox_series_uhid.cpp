@@ -26,7 +26,7 @@
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
-static void require(bool ok, const char *message) {
+static void require(bool ok, const std::string &message) {
   if (!ok) {
     throw std::runtime_error(message);
   }
@@ -59,6 +59,26 @@ static int find_device(const std::string &identity) {
     std::this_thread::sleep_for(50ms);
   }
   throw std::runtime_error("temporary controller hidraw node unavailable");
+}
+
+static std::string bound_driver(const std::string &identity) {
+  for (const auto &entry : fs::directory_iterator("/sys/class/hidraw")) {
+    std::ifstream file(entry.path() / "device/uevent");
+    std::string line;
+    std::string driver = "(none)";
+    bool match = false;
+    while (std::getline(file, line)) {
+      if (line == "HID_UNIQ=" + identity) {
+        match = true;
+      } else if (line.rfind("DRIVER=", 0) == 0) {
+        driver = line.substr(7);
+      }
+    }
+    if (match) {
+      return driver;
+    }
+  }
+  return "(unknown)";
 }
 
 static std::array<unsigned char, 64> read_report(int fd, int &size) {
@@ -105,7 +125,15 @@ int main() {
     hidraw_devinfo info {};
     require(ioctl(fd.value, HIDIOCGRAWINFO, &info) == 0, "hidraw info read failed");
     require(info.bustype == BUS_BLUETOOTH, "controller is not Bluetooth");
-    require(static_cast<unsigned short>(info.vendor) == 0x045E && static_cast<unsigned short>(info.product) == 0x0B13, "controller ids differ");
+    {
+      char ids[160];
+      std::snprintf(ids, sizeof(ids), "hidraw bus 0x%04x vendor 0x%04x product 0x%04x driver %s",
+                    static_cast<unsigned>(info.bustype), static_cast<unsigned short>(info.vendor),
+                    static_cast<unsigned short>(info.product), bound_driver(address).c_str());
+      std::fprintf(stderr, "%s\n", ids);
+      require(static_cast<unsigned short>(info.vendor) == 0x045E && static_cast<unsigned short>(info.product) == 0x0B13,
+              std::string("controller ids differ: ") + ids);
+    }
 
     // Drain the neutral report sent at creation.
     int size = 0;
